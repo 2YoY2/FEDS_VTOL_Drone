@@ -1,0 +1,5 @@
+Flask==3.0.3
+Flask-SocketIO==5.3.6
+eventlet==0.35.2
+numpy==1.26.4
+opencv-python-headless==4.10.0.82

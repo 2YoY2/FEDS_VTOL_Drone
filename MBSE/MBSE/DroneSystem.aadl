@@ -1,0 +1,426 @@
+package TricopterSystem
+public
+  with AADL_Project;
+  with Data_Model;
+
+  -- ==================== DATA TYPES ====================
+  
+  data IMU_Data
+  properties
+    Data_Model::Data_Representation => Struct;
+    Data_Size => 52 Bytes; -- 13 x 4 bytes (type + 3 floats)
+  end IMU_Data;
+  
+  data Sensor_Vector
+  properties
+    Data_Model::Data_Representation => Struct;
+    Data_Size => 12 Bytes; -- 3 x 4 bytes floats
+  end Sensor_Vector;
+  
+  data Altitude_Data
+  properties
+    Data_Model::Data_Representation => Float;
+    Data_Size => 4 Bytes;
+  end Altitude_Data;
+  
+  data PWM_Signal
+  properties
+    Data_Model::Data_Representation => Integer;
+    Data_Model::Integer_Range => 100 .. 2000;
+    Data_Size => 2 Bytes;
+  end PWM_Signal;
+  
+  data RPM_Data
+  properties
+    Data_Model::Data_Representation => Integer;
+    Data_Model::Integer_Range => 0 .. 50000;
+    Data_Size => 4 Bytes;
+  end RPM_Data;
+  
+  data Control_Command
+  properties
+    Data_Model::Data_Representation => Struct;
+    Data_Size => 6 Bytes; -- 3 x 2 bytes PWM values
+  end Control_Command;
+  
+  data PID_State
+  properties
+    Data_Model::Data_Representation => Struct;
+    Data_Size => 12 Bytes; -- 3 x 4 bytes floats (P, I, D)
+  end PID_State;
+
+  -- ==================== DEVICE INTERFACES ====================
+  
+  device WiFi_Module
+  features
+    udp_port: provides bus access WiFi_Bus.UDP;
+    tcp_port: provides bus access WiFi_Bus.TCP;
+  properties
+    Period => 1 ms;
+  end WiFi_Module;
+  
+  device IMU_Sensor
+  features
+    accel_out: out data port Sensor_Vector;
+    gyro_out: out data port Sensor_Vector;
+    mag_out: out data port Sensor_Vector;
+  properties
+    Period => 4 ms; -- 250Hz
+    Dispatch_Protocol => Periodic;
+  end IMU_Sensor;
+  
+  device Ultrasonic_Sensor
+  features
+    altitude_out: out data port Altitude_Data;
+    trig_pin: requires bus access Digital_IO;
+    echo_pin: requires bus access Digital_IO;
+  properties
+    Period => 20 ms; -- 50Hz
+    Dispatch_Protocol => Periodic;
+  end Ultrasonic_Sensor;
+  
+  device Brushless_Motor
+  features
+    pwm_in: in data port PWM_Signal;
+    tach_out: out data port RPM_Data;
+    pwm_pin: requires bus access PWM_Bus;
+    tach_pin: requires bus access Digital_IO;
+  properties
+    Period => 100 ms; -- RPM monitoring
+    Dispatch_Protocol => Periodic;
+  end Brushless_Motor;
+
+  -- ==================== FILTER COMPONENTS ====================
+  
+  thread LowPass_Filter
+  features
+    raw_input: in data port Sensor_Vector;
+    filtered_output: out data port Sensor_Vector;
+  properties
+    Dispatch_Protocol => Sporadic;
+    Period => 4 ms;
+    Deadline => 1 ms;
+    Stack_Size => 512 Bytes;
+    Priority => 8;
+  end LowPass_Filter;
+  
+  thread Kalman_Filter
+  features
+    gyro_input: in data port Sensor_Vector;
+    accel_input: in data port Sensor_Vector;
+    mag_input: in data port Sensor_Vector;
+    attitude_output: out data port Sensor_Vector;
+  properties
+    Dispatch_Protocol => Sporadic;
+    Period => 4 ms;
+    Deadline => 2 ms;
+    Stack_Size => 1024 Bytes;
+    Priority => 9;
+  end Kalman_Filter;
+
+  -- ==================== CONTROL THREADS ====================
+  
+  thread PID_Controller
+  features
+    target_altitude: in data port Altitude_Data;
+    current_altitude: in data port Altitude_Data;
+    attitude_data: in data port Sensor_Vector;
+    motor_commands: out data port Control_Command;
+  properties
+    Dispatch_Protocol => Periodic;
+    Period => 4 ms; -- 250Hz control loop
+    Deadline => 3 ms;
+    Stack_Size => 2048 Bytes;
+    Priority => 10; -- Highest priority for control
+  end PID_Controller;
+  
+  thread Motor_Control_Task
+  features
+    motor_id: in parameter Base_Types::Integer;
+    pwm_command: in data port PWM_Signal;
+    rpm_feedback: out data port RPM_Data;
+    motor_ready: out event port;
+  properties
+    Dispatch_Protocol => Periodic;
+    Period => 100 ms;
+    Deadline => 50 ms;
+    Stack_Size => 2048 Bytes;
+    Priority => 7;
+  end Motor_Control_Task;
+  
+  thread Serial_Interface
+  features
+    manual_commands: out data port Control_Command;
+    status_output: in data port RPM_Data;
+  properties
+    Dispatch_Protocol => Sporadic;
+    Period => 10 ms;
+    Stack_Size => 4096 Bytes;
+    Priority => 3;
+  end Serial_Interface;
+  
+  thread Telemetry_Manager
+  features
+    imu_data: in data port IMU_Data;
+    altitude_data: in data port Altitude_Data;
+    telemetry_out: out data port IMU_Data;
+    altitude_command: in data port Altitude_Data;
+    wifi_udp: requires bus access WiFi_Bus.UDP;
+    wifi_tcp: requires bus access WiFi_Bus.TCP;
+  properties
+    Dispatch_Protocol => Sporadic;
+    Period => 4 ms;
+    Stack_Size => 2048 Bytes;
+    Priority => 6;
+  end Telemetry_Manager;
+  
+  thread Report_Task
+  features
+    rpm_data: in data port RPM_Data;
+    pwm_data: in data port PWM_Signal;
+    all_motors_ready: in event port;
+  properties
+    Dispatch_Protocol => Periodic;
+    Period => 1000 ms;
+    Stack_Size => 2048 Bytes;
+    Priority => 2;
+  end Report_Task;
+  
+  thread Watchdog_Task
+  features
+    motor_status: in event port;
+    system_reset: out event port;
+  properties
+    Dispatch_Protocol => Periodic;
+    Period => 100 ms;
+    Deadline => 50 ms;
+    Stack_Size => 2048 Bytes;
+    Priority => 9; -- High priority for safety
+  end Watchdog_Task;
+
+  -- ==================== PROCESS COMPONENTS ====================
+  
+  process Flight_Control_Process
+  features
+    imu_input: in data port IMU_Data;
+    altitude_input: in data port Altitude_Data;
+    altitude_target: in data port Altitude_Data;
+    motor_output: out data port Control_Command;
+  end Flight_Control_Process;
+  
+  process implementation Flight_Control_Process.impl
+  subcomponents
+    lpf_accel: thread LowPass_Filter;
+    lpf_gyro: thread LowPass_Filter;
+    lpf_mag: thread LowPass_Filter;
+    kalman: thread Kalman_Filter;
+    pid_ctrl: thread PID_Controller;
+  connections
+    -- Filter connections would be detailed here
+    accel_filter: port imu_input -> lpf_accel.raw_input;
+    gyro_filter: port imu_input -> lpf_gyro.raw_input;
+    mag_filter: port imu_input -> lpf_mag.raw_input;
+    
+    attitude_calc: port lpf_gyro.filtered_output -> kalman.gyro_input;
+    attitude_calc2: port lpf_accel.filtered_output -> kalman.accel_input;
+    attitude_calc3: port lpf_mag.filtered_output -> kalman.mag_input;
+    
+    control_output: port pid_ctrl.motor_commands -> motor_output;
+    altitude_ctrl: port altitude_input -> pid_ctrl.current_altitude;
+    target_ctrl: port altitude_target -> pid_ctrl.target_altitude;
+    attitude_ctrl: port kalman.attitude_output -> pid_ctrl.attitude_data;
+  end Flight_Control_Process.impl;
+  
+  process Motor_Management_Process
+  features
+    motor_commands: in data port Control_Command;
+    manual_commands: in data port Control_Command;
+    rpm_feedback: out data port RPM_Data;
+    system_status: out event port;
+  end Motor_Management_Process;
+  
+  process implementation Motor_Management_Process.impl
+  subcomponents
+    motor1_ctrl: thread Motor_Control_Task;
+    motor2_ctrl: thread Motor_Control_Task;
+    motor3_ctrl: thread Motor_Control_Task;
+    watchdog: thread Watchdog_Task;
+    reporter: thread Report_Task;
+  connections
+    -- Motor control connections
+    m1_ready: port motor1_ctrl.motor_ready -> watchdog.motor_status;
+    m2_ready: port motor2_ctrl.motor_ready -> watchdog.motor_status;
+    m3_ready: port motor3_ctrl.motor_ready -> watchdog.motor_status;
+    
+    safety_reset: port watchdog.system_reset -> system_status;
+    
+    rpm_report1: port motor1_ctrl.rpm_feedback -> reporter.rpm_data;
+    rpm_report2: port motor2_ctrl.rpm_feedback -> reporter.rpm_data;
+    rpm_report3: port motor3_ctrl.rpm_feedback -> reporter.rpm_data;
+  end Motor_Management_Process.impl;
+  
+  process Communication_Process
+  features
+    telemetry_in: in data port IMU_Data;
+    altitude_in: in data port Altitude_Data;
+    altitude_target_out: out data port Altitude_Data;
+    manual_control_out: out data port Control_Command;
+    wifi_bus: requires bus access WiFi_Bus;
+  end Communication_Process;
+  
+  process implementation Communication_Process.impl
+  subcomponents
+    telemetry_mgr: thread Telemetry_Manager;
+    serial_if: thread Serial_Interface;
+  connections
+    telem_in: port telemetry_in -> telemetry_mgr.imu_data;
+    alt_in: port altitude_in -> telemetry_mgr.altitude_data;
+    manual_out: port serial_if.manual_commands -> manual_control_out;
+  end Communication_Process.impl;
+
+  -- ==================== BUS DEFINITIONS ====================
+  
+  bus WiFi_Bus
+  end WiFi_Bus;
+  
+  bus implementation WiFi_Bus.UDP
+  properties
+    Transmission_Time => [1 ms .. 5 ms];
+    Bandwidth => 54.0 MBps;
+  end WiFi_Bus.UDP;
+  
+  bus implementation WiFi_Bus.TCP
+  properties
+    Transmission_Time => [2 ms .. 10 ms];
+    Bandwidth => 54.0 MBps;
+  end WiFi_Bus.TCP;
+  
+  bus PWM_Bus
+  properties
+    Transmission_Time => [20 us .. 20 us]; -- 400Hz PWM period = 2.5ms
+  end PWM_Bus;
+  
+  bus Digital_IO
+  properties
+    Transmission_Time => [1 us .. 1 us];
+  end Digital_IO;
+
+  -- ==================== SYSTEM ARCHITECTURE ====================
+  
+  system Tricopter_Flight_Controller
+  features
+    external_wifi: requires bus access WiFi_Bus;
+  end Tricopter_Flight_Controller;
+  
+  system implementation Tricopter_Flight_Controller.impl
+  subcomponents
+    -- Processors
+    esp32_mcu: processor ESP32_Processor.impl;
+    
+    -- Devices
+    wifi_module: device WiFi_Module;
+    imu: device IMU_Sensor;
+    ultrasonic: device Ultrasonic_Sensor;
+    motor1: device Brushless_Motor;
+    motor2: device Brushless_Motor;
+    motor3: device Brushless_Motor;
+    
+    -- Processes
+    flight_ctrl: process Flight_Control_Process.impl;
+    motor_mgmt: process Motor_Management_Process.impl;
+    communication: process Communication_Process.impl;
+    
+    -- Buses
+    wifi_net: bus WiFi_Bus.UDP;
+    pwm_bus1: bus PWM_Bus;
+    pwm_bus2: bus PWM_Bus;
+    pwm_bus3: bus PWM_Bus;
+    digital_io_bus: bus Digital_IO;
+    
+  connections
+    -- WiFi connections
+    wifi_conn: bus access wifi_net <-> wifi_module.udp_port;
+    wifi_ext: bus access external_wifi <-> wifi_net;
+    wifi_comm: bus access wifi_net <-> communication.wifi_bus;
+    
+    -- Motor PWM connections
+    motor1_pwm: bus access pwm_bus1 <-> motor1.pwm_pin;
+    motor2_pwm: bus access pwm_bus2 <-> motor2.pwm_pin;
+    motor3_pwm: bus access pwm_bus3 <-> motor3.pwm_pin;
+    
+    -- Digital IO for tachometers and ultrasonic
+    motor1_tach: bus access digital_io_bus <-> motor1.tach_pin;
+    motor2_tach: bus access digital_io_bus <-> motor2.tach_pin;
+    motor3_tach: bus access digital_io_bus <-> motor3.tach_pin;
+    us_trig: bus access digital_io_bus <-> ultrasonic.trig_pin;
+    us_echo: bus access digital_io_bus <-> ultrasonic.echo_pin;
+    
+    -- Data flow connections
+    imu_to_flight: port imu.accel_out -> flight_ctrl.imu_input;
+    altitude_to_flight: port ultrasonic.altitude_out -> flight_ctrl.altitude_input;
+    
+    flight_to_motor: port flight_ctrl.motor_output -> motor_mgmt.motor_commands;
+    manual_to_motor: port communication.manual_control_out -> motor_mgmt.manual_commands;
+    
+    alt_target: port communication.altitude_target_out -> flight_ctrl.altitude_target;
+    
+    -- Motor feedback
+    motor1_rpm: port motor1.tach_out -> motor_mgmt.rpm_feedback;
+    motor2_rpm: port motor2.tach_out -> motor_mgmt.rpm_feedback;
+    motor3_rpm: port motor3.tach_out -> motor_mgmt.rpm_feedback;
+    
+    -- PWM outputs to motors
+    pwm_to_motor1: port flight_ctrl.motor_output -> motor1.pwm_in;
+    pwm_to_motor2: port flight_ctrl.motor_output -> motor2.pwm_in;
+    pwm_to_motor3: port flight_ctrl.motor_output -> motor3.pwm_in;
+    
+  properties
+    -- System timing properties
+    Frame_Period => 4 ms; -- 250Hz main control loop
+    Slot_Time => 1 ms;
+    
+  end Tricopter_Flight_Controller.impl;
+
+  -- ==================== PROCESSOR DEFINITION ====================
+  
+  processor ESP32_Processor
+  features
+    wifi_bus: provides bus access WiFi_Bus;
+    pwm_channels: provides bus access PWM_Bus;
+    gpio_pins: provides bus access Digital_IO;
+  end ESP32_Processor;
+  
+  processor implementation ESP32_Processor.impl
+  subcomponents
+    core0: virtual processor Core.dual_core {Processor_Capacity => 240.0 MIPS;};
+    core1: virtual processor Core.dual_core {Processor_Capacity => 240.0 MIPS;};
+  properties
+    Clock_Period => 4.17 ns; -- 240MHz
+    Processor_Capacity => 480.0 MIPS; -- Dual core total
+    Scheduling_Protocol => (POSIX_1003_HIGHEST_PRIORITY_FIRST_PROTOCOL);
+  end ESP32_Processor.impl;
+  
+  virtual processor Core
+  end Core;
+  
+  virtual processor implementation Core.dual_core
+  properties
+    Scheduling_Protocol => (POSIX_1003_HIGHEST_PRIORITY_FIRST_PROTOCOL);
+    Processor_Capacity => 240.0 MIPS;
+  end Core.dual_core;
+
+  -- ==================== MEMORY DEFINITION ====================
+  
+  memory Main_Memory
+  properties
+    Memory_Size => 520 KByte; -- ESP32 SRAM
+    Access_Time => 10 ns;
+  end Main_Memory;
+  
+  memory Flash_Memory
+  properties
+    Memory_Size => 4 MByte; -- External flash
+    Access_Time => 100 ns;
+  end Flash_Memory;
+
+end TricopterSystem;
